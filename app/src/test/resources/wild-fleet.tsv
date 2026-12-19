@@ -1,0 +1,27 @@
+# case    comma-separated station:observationAge:uploadAge:state[:statusAge] in seconds    rows    linked    recording
+single    pc:0:0:record    1    1    1
+passive    pc:5:3:record,phone:0:0:adv    2    1    1
+complete    pc:20:1:record,phone:10:5:complete    2    1    0
+restart    pc:10:5:record,phone:20:1:complete    2    1    1
+fault    pc:20:10:record,phone:5:0:fault    2    1    0
+unknown    pc:10:2:record,phone:1:0:unknown    2    1    1
+lost    pc:10:1:lost    1    0    0
+lostOther    pc:15:2:lost,phone:25:5:record    2    1    1
+dupStop    pc:21:4:record,pc:5:3:complete    1    1    0
+dupOldUploadedLate    phone:10:9:record,phone:20:0:complete    1    1    1
+dupWithdrawal    pc:10:9:record,pc:10:1:lost    1    0    0
+oldObservation    pc:2000:1:record,phone:60:59:adv    1    0    0
+oldUpload    pc:70:1900:record,phone:20:15:complete    1    1    0
+expired    pc:721:721:record    1    0    0
+boundary    pc:720:720:record    1    1    1
+heartbeat    pc:599:595:record    1    1    1
+staleStatus    pc:0:0:record:31    1    1    0
+staleLink    pc:2000:1:record    1    0    0
+usb    pc:2:1:usb    1    1    1
+usbStop    pc:2:1:usbIdle,phone:5:3:record    2    1    0
+unconfirmed    phone:5:1:preparing    1    1    0
+lastDuration    phone:20:15:complete,pc:8:1:adv    2    1    0
+newClock    phone:-1800:0:record    1    0    0
+legacyAdvAge    phone:4900:4:record:6    1    1    1
+staleStop    pc:65:60:record,phone:1:0:complete:40    2    1    1
+staleRecord    pc:65:60:complete,phone:1:0:record:40    2    1    0

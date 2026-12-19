@@ -539,6 +539,11 @@ class Ce32BleManager(
         }
 
         val sessionBeforeConnect = currentState(deviceId)
+        val waitUntil=sessionBeforeConnect?.neuropixels?.pendingRename?.reconnectAfterMs ?: 0L
+        if (System.currentTimeMillis()<waitUntil) {
+            _statusBanner.value = "The radio is saving its name. Wait 11 seconds after disconnecting before reconnecting."
+            return
+        }
         Log.d(
             "Ce32BleManager",
             "connect request id=$deviceId hostState=${sessionBeforeConnect?.hostState} status=${sessionBeforeConnect?.statusText} fromReconnect=$fromReconnect batchConnect=$batchConnect fastBootstrap=$fastBootstrap",
@@ -2879,21 +2884,25 @@ class Ce32BleManager(
         handle.npSession = NpBleSession(ioScope, write = { frame ->
             writeCommand(handle, frame, "Neuropixels control", surfaceMessage = false, surfaceEvent = false, neuropixelsCommand = true)
         }, publish = { state ->
+            if (handle.disconnectRequestedByUser) return@NpBleSession
+            state.verifiedName?.let { handle.latestName=it }
             updateSession(handle.id) { old ->
+                if (old.hostState==BleHostSessionState.Disconnecting) return@updateSession old
                 val status = state.status
                 val host = when {
                     status == null -> BleHostSessionState.Syncing
                     status.version == 2 && status.state == 4 || status.version == 1 && status.state == 2 -> BleHostSessionState.StoppingRecording
-                    status.version == 2 && status.state == 3 || status.version == 1 && status.state == 1 -> BleHostSessionState.Recording
+                    status.capturing -> BleHostSessionState.Recording
                     status.recording -> BleHostSessionState.StartingRecording
                     else -> BleHostSessionState.Synced
                 }
-                old.copy(neuropixels = state, hostState = host, statusText = status?.stateLabel ?: "Identifying Neuropixels…",
+                old.copy(neuropixels = state, name=state.verifiedName ?: old.name, hostState = host, statusText = status?.stateLabel ?: "Identifying Neuropixels…",
                     awaitingLiveSync = false, recordingSeconds = state.media?.seconds ?: status?.recordedSeconds ?: old.recordingSeconds,
                     syncText = state.clockMessage, lastFailure = state.failure, lastMessage = state.message)
             }
         }, retire = { reason -> disconnect(handle.id, reason, userRequested = true) }, retainedMaps = previousNp?.probeMaps.orEmpty(),
-            retainedClosedLoop = previousNp?.closedLoop, retainedClosedLoopUncertain = previousNp?.closedLoopUncertain == true)
+            retainedClosedLoop = previousNp?.closedLoop, retainedClosedLoopUncertain = previousNp?.closedLoopUncertain == true,
+            retainedUid=previousNp?.deviceUid.orEmpty(),pendingRename=previousNp?.pendingRename)
         handle.npSession?.connect()
     }
 

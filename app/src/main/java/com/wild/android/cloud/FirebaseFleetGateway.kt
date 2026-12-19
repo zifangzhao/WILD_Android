@@ -102,7 +102,12 @@ class FirebaseFleetGateway(
     private val pendingHistorySamples = mutableMapOf<String, MutableMap<Long, CloudFleetHistorySample>>()
     private val latestCompleteAdvertisementSamples = mutableMapOf<String, CloudFleetHistorySample>()
     private var lastPublishedAtMs = 0L
-    private var scheduledFingerprint: String? = null
+    private var statusExpiryJob: Job? = null
+    private var statusExpiryAt = 0L
+    private val publishedLinks = mutableMapOf<String, CloudFleetDeviceSnapshot>()
+    private var publishing = false
+    private var publishGeneration = 0L
+    private var retryAfterMs = 0L
     private var publishedOwnerId: String? = null
     private var remoteFleetViewVisible = false
 
@@ -118,9 +123,21 @@ class FirebaseFleetGateway(
             return
         }
 
+        // A failed poll produces no new BLE event. Expire its claim locally once,
+        // without subscribing to Firestore or writing a heartbeat on every poll.
+        val expiry = pendingSessions.asSequence().filter { it.isConnected && it.isNeuropixels && it.neuropixels.fresh(now) }
+            .minOfOrNull { it.neuropixels.reportedAtMs + 30_001L } ?: 0L
+        if (expiry != statusExpiryAt) {
+            statusExpiryJob?.cancel()
+            statusExpiryAt = expiry
+            if (expiry > now) statusExpiryJob = appScope.launch {
+                delay(expiry - now)
+                publishLocalFleet(pendingSessions)
+            }
+        }
         captureHistorySamples(pendingSessions, now)
-
-        val fingerprint = cloudStatusFingerprint(pendingSessions)
+        if (publishing || publishJob?.isActive == true) return
+        val fingerprint = cloudStatusFingerprint(pendingSessions, now)
         if (
             fingerprint == latestStatusFingerprint &&
             now - lastPublishedAtMs < PublishEvaluationIntervalMs
@@ -128,18 +145,11 @@ class FirebaseFleetGateway(
             return
         }
 
-        // Scanners can update their local state many times per second. When
-        // the cloud-relevant state has not changed, retain the existing
-        // scheduled publish instead of continually cancelling its debounce.
-        if (publishJob?.isActive == true && scheduledFingerprint == fingerprint) {
-            return
-        }
-
-        publishJob?.cancel()
-        scheduledFingerprint = fingerprint
+        // Coalesce into a fixed window. New scans update pendingSessions without
+        // delaying a disconnect indefinitely. Only one commit can be in flight.
         publishJob = appScope.launch {
-            delay(PublishDebounceMs)
-            scheduledFingerprint = null
+            delay(maxOf(PublishDebounceMs, retryAfterMs - now))
+            publishJob = null
             publishLatestFleet()
         }
     }
@@ -227,7 +237,7 @@ class FirebaseFleetGateway(
         val reportableSessions = pendingSessions.filter { session ->
             shouldPublishCloudSession(session, publishedAt)
         }
-        val fingerprint = cloudStatusFingerprint(reportableSessions)
+        val fingerprint = cloudStatusFingerprint(reportableSessions, publishedAt)
         if (
             fingerprint == latestStatusFingerprint &&
             publishedAt - lastPublishedAtMs < PublishEvaluationIntervalMs
@@ -251,7 +261,8 @@ class FirebaseFleetGateway(
                     publishedAtMs = publishedAt,
                 )
             }
-            val snapshotsToPublish = snapshots.filter { snapshot ->
+            val withdrawals = missingCloudWithdrawals(publishedLinks.values, snapshots, publishedAt)
+            val snapshotsToPublish = withdrawals + snapshots.filter { snapshot ->
                 latestDeviceFingerprints[snapshot.documentId] != cloudSnapshotFingerprint(snapshot) ||
                     publishedAt - (latestDevicePublishedAtMs[snapshot.documentId] ?: 0L) >=
                     snapshot.heartbeatIntervalMs
@@ -264,11 +275,11 @@ class FirebaseFleetGateway(
 
             val batch = firestore.batch()
             snapshotsToPublish.forEach { snapshot ->
-                batch.set(
-                    deviceCollection.document(snapshot.documentId),
-                    snapshot.toFirestoreFields(),
-                    SetOptions.merge(),
-                )
+                val ref = deviceCollection.document(snapshot.documentId)
+                // Only our own NP station document is replaced. Drop obsolete fields
+                // (including legacy UIDs) instead of merging a past state into a new link.
+                if (snapshot.npDeviceKey != null) batch.set(ref, snapshot.toFirestoreFields())
+                else batch.set(ref, snapshot.toFirestoreFields(), SetOptions.merge())
             }
             val historySamplesToPublish = snapshotsToPublish.associate { snapshot ->
                 snapshot.documentId to historySamplesFor(snapshot)
@@ -284,9 +295,11 @@ class FirebaseFleetGateway(
                         )
                     }
             }
+            val generation = publishGeneration
+            publishing = true
             batch.commit()
                 .addOnSuccessListener {
-                    if (sharedUser()?.uid != userId) {
+                    if (generation != publishGeneration || sharedUser()?.uid != userId) {
                         return@addOnSuccessListener
                     }
                     latestStatusFingerprint = fingerprint
@@ -294,6 +307,8 @@ class FirebaseFleetGateway(
                     snapshotsToPublish.forEach { snapshot ->
                         latestDeviceFingerprints[snapshot.documentId] = cloudSnapshotFingerprint(snapshot)
                         latestDevicePublishedAtMs[snapshot.documentId] = publishedAt
+                        if (snapshot.connected && snapshot.npDeviceKey != null) publishedLinks[snapshot.documentId] = snapshot
+                        else publishedLinks.remove(snapshot.documentId)
                     }
                     historySamplesToPublish.forEach { (documentId, samples) ->
                         val pendingSamples = pendingHistorySamples[documentId] ?: return@forEach
@@ -315,7 +330,18 @@ class FirebaseFleetGateway(
                         message = cloudReadyMessage(user, pendingSessions.size),
                     )
                 }
-                .addOnFailureListener(::reportFirestoreFailure)
+                .addOnFailureListener { error ->
+                    if (generation == publishGeneration && sharedUser()?.uid == userId) {
+                        retryAfterMs = nowMs() + ActiveCloudHeartbeatMs
+                        reportFirestoreFailure(error)
+                    }
+                }
+                .addOnCompleteListener {
+                    if (generation == publishGeneration && sharedUser()?.uid == userId) {
+                        publishing = false
+                        publishLocalFleet(pendingSessions)
+                    }
+                }
         }
     }
 
@@ -348,7 +374,7 @@ class FirebaseFleetGateway(
     private fun startRemoteFleetListener(user: FirebaseUser) {
         if (listeningUid == user.uid && remoteFleetRegistration != null) return
 
-        stopRemoteFleetListener(clearDevices = false)
+        stopRemoteFleetListener(clearDevices = true)
         listeningUid = user.uid
         val reportQueryStartMs = nowMs() - CloudReportRetentionMs
         remoteFleetRegistration = firestore
@@ -357,6 +383,7 @@ class FirebaseFleetGateway(
             .collection(DevicesCollection)
             .whereGreaterThanOrEqualTo("lastPublishedAtMs", reportQueryStartMs)
             .addSnapshotListener { snapshots, error ->
+                if (listeningUid != user.uid || sharedUser()?.uid != user.uid) return@addSnapshotListener
                 if (error != null) {
                     reportFirestoreFailure(error)
                     return@addSnapshotListener
@@ -399,7 +426,7 @@ class FirebaseFleetGateway(
         ) {
             return
         }
-        stopRemoteFleetListener(clearDevices = false)
+        stopRemoteFleetListener(clearDevices = true)
         _state.value = _state.value.copy(
             phase = CloudFleetPhase.Guest,
             fleetOwnerId = null,
@@ -417,7 +444,12 @@ class FirebaseFleetGateway(
         pendingHistorySamples.clear()
         latestCompleteAdvertisementSamples.clear()
         lastPublishedAtMs = 0L
-        scheduledFingerprint = null
+        publishedLinks.clear()
+        publishGeneration++
+        publishing = false
+        retryAfterMs = 0L
+        statusExpiryJob?.cancel()
+        statusExpiryAt = 0L
         publishedOwnerId = null
     }
 
@@ -537,6 +569,12 @@ data class RemoteFleetDeviceUiState(
     val hardwareVersion: String?,
     val lastSeenAtMs: Long,
     val lastPublishedAtMs: Long,
+    val gatewayType: String = "android",
+    val np: RemoteNpStatus? = null,
+    val observedAtMs: Long = lastSeenAtMs,
+    val statusAdvertisedAtMs: Long? = null,
+    val lastReportOnly: Boolean = false,
+    val superseded: Boolean = false,
 )
 
 internal data class CloudFleetDeviceSnapshot(
@@ -573,10 +611,13 @@ internal data class CloudFleetDeviceSnapshot(
     val aiHasResult: Boolean? = null,
     val aiStatusReportedAtMs: Long? = null,
     val statusAdvertisedAtMs: Long? = null,
+    val npDeviceKey: String? = null,
 ) {
     fun toFirestoreFields(): Map<String, Any> = buildMap {
         put("gatewayId", gatewayId)
         put("gatewayLabel", gatewayLabel)
+        put("gatewayType", "android")
+        npDeviceKey?.let { put("deviceKey", it) }
         put("displayName", displayName)
         put("hostState", hostState)
         put("connected", connected)
@@ -653,32 +694,60 @@ internal data class CloudFleetHistorySample(
     }
 }
 
+private val npCloudName = Regex("^(?:WILDX|WILD-X|XE_NP|XENP)[A-Za-z0-9_-]{1,28}$", RegexOption.IGNORE_CASE)
+private val addressPattern = Regex("(?:[a-fA-F0-9]{2}-?){6}")
+
+internal fun missingCloudWithdrawals(previous: Collection<CloudFleetDeviceSnapshot>,
+                                    current: List<CloudFleetDeviceSnapshot>, now: Long): List<CloudFleetDeviceSnapshot> {
+    val present = current.mapTo(hashSetOf()) { it.documentId }
+    return previous.filter { it.connected && it.npDeviceKey != null && it.documentId !in present }.map {
+        it.copy(connected=false, recording=false, previewing=false, hostState="Disconnected · recording status unknown",
+            lastPublishedAtMs=now)
+    }
+}
+
 internal fun cloudDeviceSnapshot(
     session: DeviceSessionUiState,
     gatewayId: String,
     gatewayLabel: String,
     publishedAtMs: Long,
 ): CloudFleetDeviceSnapshot {
-    val advertisedStatus = session.advertisedHealthStatus
+    val np = session.neuropixels.takeIf { session.isNeuropixels }
+    val advertisedStatus = session.advertisedHealthStatus.takeIf { np == null }
+    val key = np?.let { cloudDeviceKey(session.id.replace(":", "").replace("-", "").uppercase()) }
+    val current = np != null && session.isConnected && session.hostState != BleHostSessionState.Syncing && np.fresh(publishedAtMs)
+    val capturing = current && np?.status?.capturing == true
+    val name = if (key == null) session.name else session.name.trim().takeIf {
+        npCloudName.matches(it) && !addressPattern.containsMatchIn(it)
+    } ?: "WILDX_" + key.take(8).uppercase()
     return CloudFleetDeviceSnapshot(
         documentId = "${gatewayId}_${cloudDeviceKey(session.id)}",
         gatewayId = gatewayId,
         gatewayLabel = gatewayLabel.take(MaxGatewayLabelLength),
-        displayName = session.name.ifBlank { "WILD device" }.take(MaxDisplayNameLength),
-        hostState = session.hostState.name,
+        npDeviceKey = key,
+        displayName = name.ifBlank { "WILD device" }.take(MaxDisplayNameLength),
+        hostState = when {
+            np == null -> session.hostState.name
+            current -> "BLE · ${np.status?.stateLabel}"
+            session.isConnected -> "BLE · status unknown"
+            session.isLinkingLike -> "${session.hostState.name} · status unknown"
+            np.status != null -> "Disconnected · recording status unknown"
+            else -> "Advertising"
+        },
         connected = session.isConnected,
-        recording = session.isRecordingLike || advertisedStatus?.recording == true,
-        previewing = session.hostState == BleHostSessionState.Previewing ||
+        recording = if (np != null) capturing else session.isRecordingLike || advertisedStatus?.recording == true,
+        previewing = if (np != null) capturing && np.preview.enabled else session.hostState == BleHostSessionState.Previewing ||
             session.waveformPreviewActive ||
             advertisedStatus?.previewing == true,
         rssiDbm = session.rssi,
-        batteryVolts = session.voltage ?: session.advertisedVoltage,
-        storageUsedMb = session.usedSpaceMb,
+        batteryVolts = (session.voltage ?: session.advertisedVoltage).takeIf { np == null },
+        storageUsedMb = session.usedSpaceMb.takeIf { np == null },
         storageUsedPercent = advertisedStatus?.storageUsedPercent,
         auxTemperatureCelsius = advertisedStatus?.auxTemperatureCelsius,
         mcuTemperatureCelsius = advertisedStatus?.mcuTemperatureCelsius,
         hasTemperatureTelemetry = advertisedStatus?.hasTemperatureTelemetry == true,
-        recordingSeconds = maxOf(session.recordingSeconds, advertisedStatus?.recordingSeconds ?: 0L),
+        recordingSeconds = if (np != null) np.media?.seconds ?: np.status?.recordedSeconds ?: 0L
+            else maxOf(session.recordingSeconds, advertisedStatus?.recordingSeconds ?: 0L),
         advertisedSampleRateHz = advertisedStatus?.advertisedSampleRateHz,
         aiModelId = advertisedStatus?.aiModelId,
         aiClassId = advertisedStatus?.aiClassId,
@@ -687,9 +756,10 @@ internal fun cloudDeviceSnapshot(
         aiResultAgeSeconds = advertisedStatus?.aiResultAgeSeconds,
         aiResultIsNew = advertisedStatus?.aiResultIsNew == true,
         aiResultAdvertisedAtMs = session.lastAiResultAtMs.takeIf { it > 0L },
-        firmwareVersion = session.swVersion,
-        hardwareVersion = session.hwVersion,
-        lastSeenAtMs = session.lastSeenAtMs.takeIf { it > 0L } ?: publishedAtMs,
+        firmwareVersion = if (np != null) np.firmware?.app?.let { "APP $it" } else session.swVersion,
+        hardwareVersion = if (np != null) "WILD-X ${np.model.substringBefore(' ')}" else session.hwVersion,
+        lastSeenAtMs = if (np != null) maxOf(session.lastSeenAtMs, np.reportedAtMs)
+            else session.lastSeenAtMs.takeIf { it > 0L } ?: publishedAtMs,
         lastPublishedAtMs = publishedAtMs,
         heartbeatIntervalMs = cloudHeartbeatIntervalMs(session),
         deviceDetails = cloudDeviceDetails(session),
@@ -697,7 +767,7 @@ internal fun cloudDeviceSnapshot(
         aiStatusReportedAtMs = session.lastAiAdvertisementAtMs.takeIf { it > 0L },
         // Explicit zero distinguishes a new gateway that has never seen a
         // status packet from legacy gateways that don't report provenance.
-        statusAdvertisedAtMs = session.lastStatusAdvertisementAtMs,
+        statusAdvertisedAtMs = if (np != null) 0L else session.lastStatusAdvertisementAtMs,
     )
 }
 
@@ -758,10 +828,17 @@ internal fun cloudDeviceKey(localDeviceId: String): String {
     }
 }
 
-internal fun cloudStatusFingerprint(sessions: Collection<DeviceSessionUiState>): String {
+internal fun cloudStatusFingerprint(sessions: Collection<DeviceSessionUiState>, now: Long = System.currentTimeMillis()): String {
     return sessions
         .sortedBy { it.id }
         .joinToString(separator = "|") { session ->
+            if (session.isNeuropixels) {
+                val np = session.neuropixels
+                return@joinToString listOf(session.id, session.name, session.hostState, np.model,
+                    np.fresh(now), np.status?.capturing, np.preview.enabled, np.firmware?.app,
+                    (np.media?.seconds ?: np.status?.recordedSeconds ?: 0L) / RecordingSecondsBucket,
+                    cloudDetailsFingerprint(cloudDeviceDetails(session))).joinToString(",")
+            }
             val advertisedStatus = session.advertisedHealthStatus
             listOf(
                 session.id,
@@ -821,11 +898,20 @@ private fun cloudMetricBucket(value: Double?, step: Double): Long? {
 }
 
 private fun remoteDeviceFromDocument(document: DocumentSnapshot): RemoteFleetDeviceUiState? {
-    val data = document.data ?: return null
-    val displayName = data["displayName"] as? String ?: return null
+    return remoteDeviceFromFields(document.id, document.data ?: return null)
+}
+
+internal fun remoteDeviceFromFields(id: String, data: Map<String, Any>): RemoteFleetDeviceUiState? {
+    val displayName = (data["displayName"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val np = remoteNpStatus(displayName, data)
+    val seen = (data["lastSeenAtMs"] as? Number)?.toLong() ?: 0L
     return RemoteFleetDeviceUiState(
-        documentId = document.id,
-        gatewayId = data["gatewayId"] as? String ?: "",
+        documentId = id,
+        gatewayId = data["gatewayId"] as? String ?: id,
+        gatewayType = data["gatewayType"] as? String ?: "android",
+        np = np,
+        observedAtMs = maxOf(seen, np?.reportedAtMs ?: 0L),
+        statusAdvertisedAtMs = (data["statusAdvertisedAtMs"] as? Number)?.toLong(),
         gatewayLabel = data["gatewayLabel"] as? String ?: "WILD Android gateway",
         displayName = displayName,
         hostState = data["hostState"] as? String ?: "Unknown",
@@ -849,7 +935,7 @@ private fun remoteDeviceFromDocument(document: DocumentSnapshot): RemoteFleetDev
         aiResultAdvertisedAtMs = (data["aiResultAdvertisedAtMs"] as? Number)?.toLong(),
         firmwareVersion = data["firmwareVersion"] as? String,
         hardwareVersion = data["hardwareVersion"] as? String,
-        lastSeenAtMs = (data["lastSeenAtMs"] as? Number)?.toLong() ?: 0L,
+        lastSeenAtMs = seen,
         lastPublishedAtMs = (data["lastPublishedAtMs"] as? Number)?.toLong() ?: 0L,
     )
 }

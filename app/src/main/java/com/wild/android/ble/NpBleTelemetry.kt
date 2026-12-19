@@ -11,7 +11,10 @@ data class NpClockReply(val version: Int, val rx: Long, val tx: Long, val genera
 
 data class NpImuSnapshot(val reportedAtMs: Long, val valid: Long, val sequence: Long,
     val acceleration: List<Double>, val angularVelocity: List<Double>, val magneticField: List<Double>,
-    val imuError: Long, val environmentError: Long)
+    val imuError: Long, val environmentError: Long, val environment: NpEnvironment? = null)
+
+data class NpEnvironment(val sequence: Long, val tick: Long, val temperatureC: Double, val humidityPercent: Double,
+    val pressureHpa: Double, val expiresAtMs: Long)
 
 /** Both NPT2 versions use the same magic but have different clock semantics. */
 internal object NpBleTelemetry {
@@ -96,7 +99,7 @@ internal object NpBleTelemetry {
     }
     fun imuMatches(q: ByteArray, b: ByteArray) = b.size == 64 && NpBleProtocol.checked(b) &&
         NpBleProtocol.u32(b,0) == 0x5253504eL && (4..12 step 4).all { NpBleProtocol.u32(b,it) == NpBleProtocol.u32(q,it) } && NpBleProtocol.u32(b,24) == NpBleProtocol.u32(q,20)
-    suspend fun imu(nextId: () -> Long, exchange: suspend (ByteArray) -> ByteArray): NpImuSnapshot {
+    suspend fun imu(nextId: () -> Long, previous: NpEnvironment? = null, exchange: suspend (ByteArray) -> ByteArray): NpImuSnapshot {
         val snapshot = ByteArray(140); var token = 0L
         for (offset in 0 until 140 step 28) {
             val q = imuRequest(nextId(), token, offset); val r = exchange(q)
@@ -105,13 +108,23 @@ internal object NpBleTelemetry {
             require(actual != 0L && (token == 0L || token == actual) && NpBleProtocol.u32(r,28) == 140L) { "IMU snapshot identity changed." }
             token = actual; r.copyInto(snapshot, offset, 32, 60)
         }
+        return parseSnapshot(snapshot,System.currentTimeMillis(),previous)
+    }
+    internal fun parseSnapshot(snapshot: ByteArray, now: Long, previous: NpEnvironment?=null): NpImuSnapshot {
+        require(snapshot.size==140)
         fun u(at: Int) = NpBleProtocol.u32(snapshot, at)
         require(u(0) == 0x31534e53L && u(4) == 1L)
         var valid = u(12); val observed = u(16)
         if (u(20) == 0L || ((observed-u(32)) and 0xffffffffL) > 100) valid = valid and 1L.inv()
         if (u(24) == 0L || ((observed-u(36)) and 0xffffffffL) > 200) valid = valid and 2L.inv()
-        if (u(28) == 0L || ((observed-u(40)) and 0xffffffffL) > 3000) valid = valid and 4L.inv()
+        val age=(observed-u(40)) and 0xffffffffL
+        val temp=u(84).toInt()
+        val expires=minOf(now+3000-age, previous?.takeIf { it.sequence==u(28) && it.tick==u(40) }?.expiresAtMs ?: Long.MAX_VALUE)
+        val environment=if (u(8) in 2L..3L && u(100)==0x60L && valid in 4L..7L && u(28)!=0L && u(108)==0L &&
+            temp in -32767..32767 && u(88) in 1L..327674L && u(92)<=100000 && age<3000)
+            NpEnvironment(u(28),u(40),temp/100.0,u(92)/1000.0,u(88)/100.0,expires) else null
+        if(environment==null || expires<=now) valid=valid and 4L.inv()
         fun axes(at: Int, scale: Double) = (0..2).map { u(at + it * 4).toInt() / scale }
-        return NpImuSnapshot(System.currentTimeMillis(), valid, u(20), axes(48,1e6), axes(60,1e3), axes(72,1e3), u(104), u(108))
+        return NpImuSnapshot(now, valid, u(20), axes(48,1e6), axes(60,1e3), axes(72,1e3), u(104), u(108),environment)
     }
 }

@@ -29,9 +29,13 @@ internal fun NeuropixelsControlScreen(
 ) {
     val np = session.neuropixels; val status = np.status
     val idle = session.isConnected && !np.busy
+    val now by produceState(System.currentTimeMillis(), session.id) {
+        while (true) { value = System.currentTimeMillis(); kotlinx.coroutines.delay(1000) }
+    }
+    fun probes(mask: Int) = np.ports(mask)
     fun send(command: NpCommand) = onAction(command.copy(deviceId=session.id))
     var page by rememberSaveable { mutableStateOf(if(initialPreview) "Preview" else "Recording") }
-    var pending by remember(session.id) { mutableStateOf<Pair<String, NpCommand>?>(null) }
+    var pending by remember(session.id, np.deviceUid, session.isConnected) { mutableStateOf<Pair<String, NpCommand>?>(null) }
     var devicesExpanded by remember { mutableStateOf(false) }
     val scroll = rememberLazyListState()
     val previewState=rememberSaveableStateHolder()
@@ -61,7 +65,15 @@ internal fun NeuropixelsControlScreen(
             }
             OutlinedButton(onClick = onLink, modifier = Modifier.heightIn(min = 48.dp)) { Text(if (session.isConnected || session.isLinkingLike) "Disconnect" else "Connect") }
         }
-        Text(if (session.isConnected) "NP${status?.version ?: "?"} · ${status?.stateLabel ?: "Reading capabilities…"}" else "Disconnected · last report retained", style = MaterialTheme.typography.titleMedium)
+        val state = when {
+            !session.isConnected -> "Disconnected · last report retained"
+            status == null -> "Reading capabilities…"
+            !np.fresh(now) -> "Status unknown · last: ${status.stateLabel}"
+            else -> status.stateLabel
+        }
+        Text("WILD-X ${np.model} · $state", style = MaterialTheme.typography.titleMedium)
+        if (np.radioMessage.isNotBlank()) Text(np.radioMessage)
+        else if (np.pendingRename != null && !session.isConnected) Text("Name unconfirmed. Reconnect manually to check the saved name.")
         if (np.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (np.failure.isNotBlank()) Text(np.failure, color = MaterialTheme.colorScheme.error)
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -70,26 +82,38 @@ internal fun NeuropixelsControlScreen(
             }
         }
         LazyColumn(state = scroll, verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.weight(1f)) {
-            if(status!=null && page=="Probe maps") item { NpCard("Probe IMRO / site maps") { NpProbeControls(session,::send) { text,command -> pending=text to command } } }
-            if(status!=null && page=="Closed-loop") item { NpCard("Closed-loop event detection") { NpClosedLoopControls(session,::send) { text,command -> pending=text to command } } }
-            if (page == "Preview") item { previewState.SaveableStateProvider("preview") { NpPreviewPanel(sessions,previewCalibrations,onAction) } }
+            if (!np.portsKnown && page in listOf("Probe maps","Closed-loop")) item { Text("Refresh status to identify the printed connectors first.") }
+            if(np.portsKnown && status!=null && page=="Probe maps") item { NpCard("Probe IMRO / site maps") { NpProbeControls(session,::send) { text,command -> pending=text to command } } }
+            if(np.portsKnown && status!=null && page=="Closed-loop") item { NpCard("Closed-loop event detection") { NpClosedLoopControls(session,::send) { text,command -> pending=text to command } } }
+            if (page == "Preview") item { previewState.SaveableStateProvider("preview") { NpPreviewPanel(sessions,now,previewCalibrations,onAction) } }
             item { NpCard("${session.name} · ${if (status?.isMedia == true) "Camera / microphone" else "Neuropixels"}") {
                 if (np.reportedAtMs > 0) Text("Last report ${time(np.reportedAtMs)} · ${np.message}")
                 if (status != null) {
-                    Text(if (status.isMedia) "Camera ${np.mediaProfile?.cameraHz ?: "?"} fps · microphone ${if (np.mediaProfile?.microphone == true) "200 kHz" else if (np.mediaProfile != null) "off" else "not read"}" else "${probes(status.probeMask)} · ${status.sampleRate} samples/s per probe")
+                    Text(if (status.isMedia) "Camera ${np.mediaProfile?.cameraHz ?: "?"} fps · microphone ${if (np.mediaProfile?.microphone == true) "200 kHz" else if (np.mediaProfile != null) "off" else "not read"}" else "Selected: ${probes(status.probeMask)} · ${status.sampleRate} samples/s per probe")
+                    if (page == "Recording" || page == "Device modes") {
+                        np.board?.let { board ->
+                            Text("Supported: ${probes(board.available)} · selection does not confirm a probe is attached")
+                            board.scan?.let { scan ->
+                                Text(if (!scan.scanned) "Startup scan unavailable" else
+                                    "BLE startup only · detected: ${probes(scan.present)} · fault: ${probes(scan.fault)} · unsupported: ${probes(scan.unsupported)}")
+                                if (scan.radio >= 0x81) Text("Startup radio error ${scan.radio}", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        np.firmware?.let { Text("Firmware CRC · app ${it.app ?: "unknown"} · USB ${it.usb ?: "unknown"}") }
+                    }
                     Text("${np.media?.seconds ?: status.recordedSeconds} s · ${"%.1f".format(status.recordedMiB)} MiB recorded · SD ${"%.2f".format(status.capacitySectors*512.0/1073741824)} GiB")
                     if (status.fault != 0L || status.error != 0L) Text("Device fault ${status.fault} · command error ${status.error}. Download important recordings before maintenance.", color = MaterialTheme.colorScheme.error)
                 }
                 OutlinedButton(onClick = { act(NpAction.ReadStatus) }, enabled = idle, modifier = Modifier.heightIn(min = 48.dp)) { Text("Refresh status") }
             } }
-            if (status != null && page == "Recording") {
+            if (status != null && np.portsKnown && page == "Recording") {
                 item {
                     // Media status has mask/rate0; use a usable neural draft,
                     // without silently changing the applied device profile.
                     var mask by rememberSaveable(session.id) { mutableIntStateOf(status.probeMask.takeIf { it > 0 } ?: 1) }
                     var rate by rememberSaveable(session.id) { mutableIntStateOf(status.sampleRate.takeIf { it > 0 } ?: 15000) }
                     NpCard("Neural recording profile") {
-                        Text(if (status.version == 2) "Choose consecutive connectors. Each probe has 384 channels; available connectors do not prove that a probe is attached." else "AP and LFP are recorded together; LFP rate = AP ÷ 12. Select a supported connector combination.")
+                        Text(if (np.board?.v3 == true) "V3 uses the V2 protocol. For one probe over BLE, use printed P2 (stream 1)." else if (status.version == 2) "Choose consecutive connectors. Each probe has 384 channels." else "AP and LFP are recorded together; LFP rate = AP ÷ 12. Select a supported connector combination.")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val available = if (status.version == 1) 7 else np.availableProbeMask.takeIf { it != 0 } ?: status.probeMask
                             (1..7).filter { it and available.inv() == 0 && NpBleProtocol.supportsProfile(status,it,rate) }.forEach { candidate ->
@@ -141,7 +165,7 @@ internal fun NeuropixelsControlScreen(
                     Text("Read is non-mutating, including during recording. Sync changes the stopped clock once and checks readback. Radio uncertainty does not include the phone's UTC error.")
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(onClick = { act(NpAction.ReadClock) }, enabled = idle && status.has(256), modifier = Modifier.heightIn(min = 48.dp)) { Text("Read clock") }
-                        Button(onClick = { act(NpAction.SyncTime) }, enabled = idle && status.stopped && status.has(256), modifier = Modifier.heightIn(min = 48.dp)) { Text("Sync phone time") }
+                        Button(onClick = { act(NpAction.SyncTime) }, enabled = idle && status.stopped && status.fault == 0L && status.error == 0L && status.has(256), modifier = Modifier.heightIn(min = 48.dp)) { Text("Sync phone time") }
                     }
                 } }
                 item { NpCard("Motion sensors · snapshot") {
@@ -152,6 +176,10 @@ internal fun NeuropixelsControlScreen(
                         Text("Acceleration (g): ${if (imu.valid and 1L != 0L) axes(imu.acceleration) else "unavailable"}")
                         Text("Angular velocity (°/s): ${if (imu.valid and 1L != 0L) axes(imu.angularVelocity) else "unavailable"}")
                         Text("Magnetic field (µT): ${if (imu.valid and 2L != 0L) axes(imu.magneticField) else "unavailable"}")
+                        imu.environment?.let { env ->
+                            Text("%.2f °C · %.1f %% RH · %.2f hPa · %s".format(env.temperatureC, env.humidityPercent, env.pressureHpa,
+                                if (now < env.expiresAtMs) "snapshot" else "last reported"))
+                        }
                         Text("Errors: IMU ${imu.imuError}, environment ${imu.environmentError}")
                     }
                     OutlinedButton(onClick = { act(NpAction.ReadImu) }, enabled = idle && (status.version == 2 || status.has(0x10000000)), modifier = Modifier.heightIn(min = 48.dp)) { Text("Read motion sensors") }
@@ -164,7 +192,7 @@ internal fun NeuropixelsControlScreen(
             }
             if (status != null && page == "Storage") item { NpCard("SD catalog & recovery") {
                 Text("Next allocation sector ${status.startSector}. Mount does not format. Recovery preserves data but may retain the entire interrupted allocation.")
-                if (status.version == 2 && status.stopped && status.state in listOf(5,7)) Text("This firmware requires Ready for storage maintenance. Apply a neural profile under Recording first; existing recordings are retained.")
+                if (status.version == 2 && status.stopped && status.state == 7) Text("Return to Ready for storage maintenance. Apply a neural profile under Recording first; existing recordings are retained.")
                 if (status.version == 2 && status.has(65536)) Text("Card full. Recovery does not necessarily release reserved space.")
                 if (status.version == 2 && status.has(131072)) Text("Interrupted catalog needs recovery. Download important recordings first.", color = MaterialTheme.colorScheme.error)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -196,6 +224,9 @@ internal fun NeuropixelsControlScreen(
                     } }
                 } }
             }
+            if (np.board != null && page == "Device modes") item { NpCard("Bluetooth name & power") {
+                NpRadioControls(session, now, ::send) { message, command -> pending = message to command }
+            } }
             if (status != null && page == "Device modes") item { NpCard("Leave BLE control for a USB mode") {
                 Text("Stop and wait for finalization first. An acknowledged handoff releases Bluetooth; check the destination on the PC. NP2 download starts from USB service, not an unsupported BLE destination4.")
                 val modes = listOf(NpAction.UsbStreaming to "USB streaming / service") + (if (status.version == 1) listOf(NpAction.UsbDownload to "USB recording download") else emptyList()) + listOf(NpAction.Loader to "Firmware loader", NpAction.Dfu to "STM32 ROM DFU")
@@ -213,7 +244,7 @@ internal fun NeuropixelsControlScreen(
     }
 }
 
-private fun probes(mask: Int) = (1..3).filter { mask and (1 shl (it-1)) != 0 }.joinToString(" + ") { "P$it" }
+
 private fun time(ms: Long) = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
 @Composable
 private fun NpCard(title: String, content: @Composable ColumnScope.() -> Unit) {

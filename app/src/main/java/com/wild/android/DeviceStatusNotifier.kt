@@ -148,7 +148,8 @@ internal data class DeviceStatusSnapshot(
         fun from(session: DeviceSessionUiState): DeviceStatusSnapshot {
             return DeviceStatusSnapshot(
                 linked = session.isConnected,
-                recording = session.isRecordingLike,
+                recording = if (session.isNeuropixels) session.isConnected && session.neuropixels.status?.capturing == true
+                    else session.isRecordingLike,
                 failure = session.lastFailure,
                 eligibleForRangeAlert = session.bulkConnectEligible,
             )

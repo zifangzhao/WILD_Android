@@ -17,6 +17,8 @@ internal class NpBleSession(
     retainedMaps: List<NpProbeMap> = emptyList(),
     retainedClosedLoop: NpClosedLoopStatus? = null,
     retainedClosedLoopUncertain: Boolean = false,
+    private val retainedUid: String = "",
+    pendingRename: NpPendingRename? = null,
 ) {
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
@@ -25,7 +27,7 @@ internal class NpBleSession(
     private var pendingCommand = 0xB9
     private var sequence = System.currentTimeMillis() and 0xffffffffL
     @Volatile private var closed = false
-    @Volatile private var ui = NpDeviceUiState(probeMaps=retainedMaps,closedLoop=retainedClosedLoop,
+    @Volatile private var ui = NpDeviceUiState(deviceUid=retainedUid,probeMaps=retainedMaps,closedLoop=retainedClosedLoop,pendingRename=pendingRename,
         closedLoopUncertain=retainedClosedLoopUncertain || retainedClosedLoop?.configured==true)
     private val uiGate = Any()
     private var clockVersion = 0
@@ -33,6 +35,10 @@ internal class NpBleSession(
     private var clockMappingMatchesPhone = false
     private var previewJob: Job? = null
     private var previewRequest: ByteArray? = null
+    private var leaseRetiredAt=0L
+    @Volatile private var radioDeparting=false
+    private val renameToVerify = pendingRename
+    private class ReplyTimeout : IOException("No matching WILDX reply. Outcome unknown; read status before retrying. No command was replayed.")
     @Volatile private var previewInput: Channel<ByteArray>? = null
     private val awaitingProbeReceipts = java.util.ArrayDeque<Int>()
     private var expectedClosedLoop: ByteArray? = null
@@ -63,7 +69,7 @@ internal class NpBleSession(
                 delay(5_000)
                 // Background reads yield to the user's command, rather than
                 // building a queue in front of Stop.
-                if (ui.status != null && control.tryLock()) try {
+                if (ui.status != null && !radioDeparting && control.tryLock()) try {
                     if (readStatus().isMedia) readMedia()
                     else if (awaitingProbeReceipts.isNotEmpty() && ui.status?.let { if(it.version==1)it.state in 1..4 else it.state in listOf(3,4,5,6,7,255) }==true) {
                         val port=awaitingProbeReceipts.first
@@ -77,7 +83,7 @@ internal class NpBleSession(
         }
     }
     private suspend fun exchange(frame: ByteArray, responseCommand: Int? = null, matches: (ByteArray) -> Boolean): ByteArray {
-        if (closed) throw CancellationException("WILDX connection is closed.")
+        if (closed || radioDeparting) throw CancellationException("WILDX connection is closed.")
         val response = CompletableDeferred<ByteArray>()
         // The short 82 discovery request answers on B9, unlike normal controls.
         pendingCommand = responseCommand ?: when (frame[1].toInt() and 255) { 0x82 -> 0xB9; 0x33 -> 0x90; else -> frame[1].toInt() and 255 }
@@ -85,7 +91,7 @@ internal class NpBleSession(
         try {
             if (!write(frame)) throw IOException("WILDX command was not fully sent. Read status before another action.")
             return withTimeoutOrNull(5_000) { response.await() }
-                ?: throw IOException("No matching WILDX reply. Outcome unknown; read status before retrying. No command was replayed.")
+                ?: throw ReplyTimeout()
         } finally { if (pending?.second === response) pending = null }
     }
     private suspend fun exchange(request: ByteArray) = exchange(NpBleProtocol.frame(0xB9, request)) { NpBleProtocol.matches(request, it) }
@@ -112,6 +118,7 @@ internal class NpBleSession(
         return accept(exchange(NpBleProtocol.request(version, 0, nextId())))
     }
     private suspend fun action(label: String, block: suspend () -> Unit) = control.withLock {
+        if (radioDeparting || closed) return@withLock
         update { it.copy(busy = true, message = label, failure = "") }
         try { block() }
         catch (cancelled: CancellationException) { throw cancelled }
@@ -119,26 +126,95 @@ internal class NpBleSession(
         finally { update { it.copy(busy = false) } }
     }
     suspend fun refresh() = action("Reading Neuropixels status…") {
-        val status = readStatus()
-        if (status.version == 2 && ui.availableProbeMask == 0) {
-            val id = nextId()
-            val request = ByteArray(64)
-            NpBleProtocol.put(request, 0, 0x3243504e)
-            request[4] = 2; request[5] = 5
-            NpBleProtocol.put(request, 8, id); NpBleProtocol.seal(request)
-            val caps = exchange(NpBleProtocol.frame(0xB8, request)) {
-                NpBleProtocol.checked(it) && NpBleProtocol.u32(it, 0) == 0x3252504eL && it[4] == 2.toByte() && it[5] == 5.toByte() &&
-                    NpBleProtocol.u32(it, 8) == id && NpBleProtocol.u32(it, 16) == 876L
+        // Only canonical discovery and STATUS are safe to retry during logger boot.
+        val status = if (ui.status!=null) readStatus() else withTimeoutOrNull(30_000) {
+            var confirmed: NpDeviceStatus?=null
+            while (confirmed==null) {
+                try { confirmed=readStatus() }
+                catch (_: ReplyTimeout) { delay(250) }
             }
-            val mask = NpBleProtocol.u32(caps, 24).toInt()
-            require(caps[6] == 0.toByte() && mask in listOf(3, 7)) { "Unsupported NP2 connector capabilities; only the current device profile is available." }
-            val uid = (32..40 step 4).joinToString("") { "%08X".format(NpBleProtocol.u32(caps, it)) }
-            update { it.copy(availableProbeMask = mask, deviceUid = uid) }
+            confirmed
+        } ?: throw IOException("Logger startup timed out. Refresh status or reconnect; no recorder command was sent.")
+        if (status.version != 2) {
+            if (retainedUid.isNotBlank()) update { it.copy(probeMaps=emptyList(), pendingRename=null) }
+            return@action
+        }
+        if (ui.board==null) {
+            val board=readBoard()
+            val changed=retainedUid.isNotBlank() && retainedUid!=board.uid
+            update { it.copy(board=board,availableProbeMask=board.available,deviceUid=board.uid,
+                probeMaps=if(changed)emptyList() else it.probeMaps,
+                radioMessage=if(changed)"Logger identity changed. Recheck probe settings." else it.radioMessage) }
+            if(changed) {
+                update { it.copy(pendingRename=null) }
+                throw IOException("New logger identity. Previous maps and rename receipt cannot be reused.")
+            }
+        }
+        val board=requireNotNull(ui.board)
+        ui.pendingRename?.takeIf { it == renameToVerify }?.let { pending ->
+            require(board.uid==pending.uid && board.canRename && ui.canUseRadio) { "Reconnect the original idle logger to verify its name." }
+            val q=NpRadio.name(board,pending.tag)
+            val name="WILDX_"+pending.suffix
+            val r=radioExchange(q)
+            update { it.copy(pendingRename=null,radioMessage="Rename unconfirmed. Check the advertised name.") }
+            NpRadio.nameReply(q,r,name)
+            update { it.copy(verifiedName=name,radioMessage="Verified BLE name: $name") }
+        }
+        if(status.has(0x02000000) && ui.firmware==null && validNpUid(board.uid)) {
+            val identity=exchange(NpFirmware.request,0xBC) { it.size==192 && NpBleProtocol.checked(it) }
+            val fw=NpFirmware.parse(identity,board.uid)
+            update { it.copy(firmware=fw) }
+        }
+    }
+    private suspend fun readBoard(): NpBoard {
+        val q=NpConfigWire.request(2,5,0,nextId())
+        val b=exchange(NpBleProtocol.frame(0xB8,q)) { NpConfigWire.matches(q,it) }
+        return NpBoard.parse(q,b)
+    }
+    private suspend fun radioExchange(q: ByteArray) =
+        exchange(NpBleProtocol.frame(0xB8,q)) { NpRadio.matches(q,it) }
+
+    private suspend fun radio(command: NpCommand) = action("Checking BLE radio and logger identity…") {
+        val board=requireNotNull(ui.board) { "Read logger capabilities first." }
+        require(ui.pendingRename==null && ui.canUseRadio && command.expectedUid==board.uid && validNpUid(board.uid)) { "Reopen Device modes for the original idle logger." }
+        require(leaseRetiredAt==0L || System.nanoTime()-leaseRetiredAt>=2_100_000_000L) { "Wait for the preview lease to expire." }
+        readStatus()
+        require(ui.canUseRadio && readBoard()==board) { "Logger, scan or recording state changed. Reconnect before continuing." }
+        val tag=nextId()
+        if(command.action==NpAction.RenameRadio) {
+            require(ui.pendingRename==null && NpRadio.validSuffix(command.radioSuffix)) { "Check the last rename and enter a valid suffix." }
+            val offer=NpRadio.name(board,tag)
+            NpRadio.nameReply(offer,radioExchange(offer))
+            val save=NpRadio.name(board,tag,command.radioSuffix)
+            val pending=NpPendingRename(board.uid,tag,command.radioSuffix,System.currentTimeMillis()+11_000)
+            update { it.copy(pendingRename=pending,radioMessage="Rename unconfirmed. Reconnect to verify; do not repeat Save.") }
+            // SAVE is delivered exactly once. The module needs the link released
+            // before it can apply the name. Verification waits for a manual reconnect.
+            NpRadio.nameReply(save,radioExchange(save))
+            val message="Name request accepted. Wait 11 seconds, then reconnect to verify WILDX_${pending.suffix}."
+            update { it.copy(pendingRename=pending.copy(reconnectAfterMs=System.currentTimeMillis()+11_000),radioMessage=message) }
+            radioDeparting=true
+            retire(message)
+        } else {
+            val mode=when(command.action) { NpAction.Standby->1; NpAction.DeepSleep->2; else->0 }
+            val request=NpRadio.power(board,tag,mode)
+            val offer=NpRadio.power(board,tag,0)
+            val info=NpRadio.powerReply(offer,radioExchange(offer))
+            update { it.copy(power=info,radioMessage="Power counters read.") }
+            if(mode!=0) {
+                NpRadio.powerReply(request,radioExchange(request))
+                val message=if(mode==1)"Standby requested. Reconnect to wake and check counters."
+                    else "Deep sleep requested. Reconnect to wake, check counters and sync the clock."
+                update { it.copy(radioMessage=message) }
+                radioDeparting=true
+                retire(message)
+            }
         }
     }
     suspend fun execute(command: NpCommand) {
         when (command.action) {
             NpAction.ReadStatus -> refresh()
+            NpAction.ReadPower, NpAction.RenameRadio, NpAction.Standby, NpAction.DeepSleep -> radio(command)
             NpAction.ApplyProfile -> selectProfile(command.mask, command.rate)
             NpAction.ApplyMedia -> applyMedia(NpMediaProfile(command.cameraHz, command.microphone))
             NpAction.ReadMedia -> action("Reading media counters…") { require(readStatus().isMedia); readMediaProfile(); readMedia() }
@@ -174,7 +250,7 @@ internal class NpBleSession(
     suspend fun selectProfile(mask: Int, rate: Int) = action("Applying probe selection and rate…") {
         stopPreviewCore()
         val status = readStatus()
-        require(status.canConfigure && NpBleProtocol.supportsProfile(status, mask, rate)) { "This profile is not available in the current device state." }
+        require(ui.portsKnown && status.canConfigure && NpBleProtocol.supportsProfile(status, mask, rate)) { "This profile is not available in the current device state." }
         val available = if (status.version == 1) 7 else ui.availableProbeMask.takeIf { it != 0 } ?: status.probeMask
         require(mask and available.inv() == 0) { "The device did not advertise all selected connectors." }
         val request = NpBleProtocol.request(status.version, 1, nextId(), mask.toLong(), rate.toLong())
@@ -246,6 +322,10 @@ internal class NpBleSession(
         if(s.version==2) {
             val q=NpConfigWire.request(2,5,port,nextId())
             val caps=exchange(NpBleProtocol.frame(0xB8,q)) { NpConfigWire.matches(q,it) }
+            val verified = NpBoard.parse(q,caps)
+            require((ui.board == null || verified == ui.board) && (retainedUid.isBlank() || ui.board != null || retainedUid == verified.uid)) {
+                "Probe mapping belongs to another logger or board revision."
+            }
             require(caps[6]==0.toByte() && NpBleProtocol.u32(caps,28)==4L && NpBleProtocol.u32(caps,24) and (1L shl port)!=0L) { "Firmware does not admit NP2013 programming on this connector." }
         }
         update { it.copy(probeMaps=(it.probeMaps.filterNot { old -> old.connector==map.connector }+map).sortedBy { m -> m.connector }) }
@@ -257,13 +337,13 @@ internal class NpBleSession(
             val data=map.payload.copyOfRange(offset,minOf(offset+32,map.payload.size))
             val ack=config(NpConfigWire.request(s.version,2,port,id,offset,data.size,if(s.version==2)map.crc else 0,data))
             require(ack.received==offset+data.size.toLong()) { "Probe upload offset mismatch; wait for transfer expiry and read status, no replay." }
-            update { it.copy(message="P${map.connector}: uploaded ${offset+data.size}/${map.payload.size} bytes…") }
+            update { it.copy(message="P${it.port(map.connector)}: uploaded ${offset+data.size}/${map.payload.size} bytes…") }
         }
         // COMMIT is delivered once. No automatic ABORT/COMMIT follows an
         // uncertain/partial write; read-only STATUS can recover resident proof.
         val receipt=config(NpConfigWire.request(s.version,3,port,id,crc=map.crc))
         require(receipt.matches(map) && receipt.portState==2) { "Map staging was not confirmed by matching ID/CRC." }
-        update { it.copy(message="P${map.connector} map staged. Not applied until probe preparation; check receipts after Start.") }
+        update { it.copy(message="P${it.port(map.connector)} map staged. Not applied until probe preparation; check receipts after Start.") }
     }
     private suspend fun readClosedLoop(op:Int):NpClosedLoopStatus {
         val q=NpClosedLoop.request(op,nextId());val raw=exchange(NpBleProtocol.frame(0xB9,q)) { NpClosedLoop.matches(q,it) }
@@ -294,6 +374,9 @@ internal class NpBleSession(
     }
     private suspend fun prepareStart(s:NpDeviceStatus) {
         require(!ui.closedLoopUncertain) { "Resolve uncertain closed-loop setup before Start; read status or explicitly Disable." }
+        require(ui.portsKnown && (retainedUid.isBlank() || ui.board?.uid == retainedUid || ui.probeMaps.isEmpty())) {
+            "Refresh status on the original logger before applying retained probe maps."
+        }
         if(ui.closedLoop?.configured==true || closedLoopSettings!=null) {
             val settings=closedLoopSettings?:error("Closed-loop was configured outside this phone's setup. Configure or Disable explicitly before Start.")
             val caps=readClosedLoop(0);NpClosedLoop.validate(s,caps,settings)
@@ -340,7 +423,12 @@ internal class NpBleSession(
         val before = readStatus()
         val request = NpBleProtocol.storage(before, nextId(), command.action, command.expectedCapacity, command.expectedStart, SecureRandom().nextLong().let { if (it == 0L) 1 else it })
         val id = NpBleProtocol.u32(request,12)
-        var status = accept(exchange(request))
+        val receipt=exchange(request)
+        val refused=before.version==2 && before.state==5 && NpBleProtocol.u32(receipt,16)==2L && NpBleProtocol.u32(receipt,20)==5L
+        var status = try { accept(receipt) } catch(e: IOException) {
+            if(refused) throw IOException("This firmware needs Ready for storage maintenance. Apply a neural profile before trying again. No command replayed.")
+            throw e
+        }
         require(status.lastMutationId == id) { "Storage mutation was not acknowledged. No command replayed." }
         repeat(40) { if (status.has(8)) { delay(250); status = readStatus(); require(status.lastMutationId == id) { "Another storage mutation occurred." } } }
         status = readStatus()
@@ -398,7 +486,7 @@ internal class NpBleSession(
     }
     private suspend fun syncClockCore() {
         val status = readStatus()
-        require(status.stopped && status.has(256)) { "Time synchronization requires a stopped device with clock support." }
+        require(status.stopped && status.fault==0L && status.error==0L && status.has(256)) { "Time synchronization requires a stopped device with clock support." }
         require(!clockCommitUncertain) { "Previous clock COMMIT is uncertain. Read the clock and investigate before another explicit synchronization; no commit replayed." }
         observeClock()
         val (reply, error) = NpBleTelemetry.synchronize(clockVersion, status.version, ::nextId, clockNow(), { exchange(it) }, { clockCommitUncertain = true })
@@ -421,13 +509,14 @@ internal class NpBleSession(
     private suspend fun readImu() = action("Reading a coherent sensor snapshot…") {
         val status = readStatus()
         require(status.version == 2 || status.has(0x10000000)) { "This firmware does not advertise BLE IMU snapshots." }
-        val sample = NpBleTelemetry.imu(::nextId) { q -> exchange(NpBleProtocol.frame(0xB9,q)) { NpBleTelemetry.imuMatches(q,it) } }
+        val sample = NpBleTelemetry.imu(::nextId,ui.imu?.environment) { q -> exchange(NpBleProtocol.frame(0xB9,q)) { NpBleTelemetry.imuMatches(q,it) } }
         update { it.copy(imu = sample, message = "Sensor snapshot received. This is a sampled view, not the full-rate IMU recording.") }
     }
-    private fun canPreview(s: NpDeviceStatus, probe: Int, band: Int) = s.has(128) && !s.has(8) && !s.isMedia &&
-        s.state == (if (s.version == 1) 1 else 3) && probe in 1..(if (s.version == 1) 3 else 2) &&
+    private fun canPreview(s: NpDeviceStatus, probe: Int, band: Int) = s.has(128) && s.capturing && !s.isMedia &&
+        probe in 1..(if (s.version == 1) 3 else 2) &&
         s.probeMask and (1 shl (probe-1)) != 0 && band in 0..(if (s.version == 1) 1 else 0)
     private fun endPreview(message: String) {
+        leaseRetiredAt=System.nanoTime()
         previewJob?.cancel(); previewJob = null; previewInput?.close(); previewInput = null
         update { it.copy(preview = it.preview.copy(enabled = false,message = message)) }
     }

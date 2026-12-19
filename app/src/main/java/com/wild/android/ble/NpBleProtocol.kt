@@ -16,15 +16,18 @@ data class NpDeviceStatus(
     val busy get() = flags and 12 != 0L
     val stopped get() = !busy && if (version == 2) state in listOf(0, 1, 5, 7, 255) else state in listOf(0, 3, 4) && flags and (131072L or 262144L) == 0L
     val recording get() = if (version == 2) state in 2..4 || state == 6 || has(4) else state in 1..2 || flags and (131072L or 262144L) != 0L || has(4)
+    // "recording" also guards armed/preparing/draining operations. Only this narrower flag is live capture.
+    val capturing get() = fault==0L && error==0L && !has(8) && if(version==2) state==3
+        else state==1 && !has(131072) && !has(262144)
     val canConfigure get() = !busy && if (version == 2) state in listOf(1, 5, 7) || state == 0 && has(16384) else stopped && has(1)
     val canStart get() = stopped && if (version == 2) {
         fault == 0L && (state == 1 || has(512) && state in listOf(5, 7)) && flags and (65536L or 131072L or 0x04000000L) == 0L &&
             NpBleProtocol.supportsProfile(this, probeMask, sampleRate)
     } else has(17) && !has(0x01000000) && startSector >= 8192 && capacitySectors > startSector && (isMedia || NpBleProtocol.supportsProfile(this, probeMask, sampleRate))
-    val canMount get() = stopped && has(16384) && if (version == 1) capacitySectors == 0L || capacitySectors > 8192 else capacitySectors > 0 && state in 0..1
+    val canMount get() = stopped && has(16384) && if (version == 1) capacitySectors == 0L || capacitySectors > 8192 else capacitySectors > 0 && (state in 0..1 || state==5 && fault==0L && error==0L)
     val canFormat get() = stopped && capacitySectors > 8192 && if (version == 1) has(1) else canMount
     val canRecover get() = if (version == 1) canMount && fault == 0L && state in listOf(0, 3) else
-        canMount && has(131072L or 32768L or 0x200000L) && flags and (262144L or 524288L) != 0L
+        canMount && state in 0..1 && has(131072L or 32768L or 0x200000L) && flags and (262144L or 524288L) != 0L
     val canOverwrite get() = version == 2 && canMount && state == 1 && error == 0L && fault == 0L &&
         has(0x00800000L or 0x04000000L or 131072L or 17L) && startSector >= 8192 && startSector % 8192 == 0L && startSector < capacitySectors
     val canSwitchMode get() = stopped && fault == 0L && has(8192) && if (version == 1) state in listOf(0, 3) else state in listOf(0, 1, 5, 7)
@@ -33,6 +36,8 @@ data class NpDeviceStatus(
     val recordedMiB get() = if (version == 2) chunks * (46592.0 / 1048576) else chunks / 16.0
     val stateLabel get() = when {
         has(8) -> "Command queued — awaiting device confirmation"
+        fault != 0L && (version == 2 && state in 1..3 || version == 1 && state == 1) -> "Device fault $fault"
+        error != 0L -> "Command error $error"
         version == 2 -> when (state) {
             0 -> "SD catalog not mounted"; 1 -> "Ready"; 2 -> "Preparing probes"; 3 -> "Recording"
             4 -> "Saving recording — keep device powered"; 5 -> "Recording complete"; 6 -> "Waiting for scheduled start"
@@ -61,11 +66,24 @@ data class NpDeviceUiState(
     val closedLoop: NpClosedLoopStatus? = null, val closedLoopUncertain: Boolean = false,
     val closedLoopCapabilities: NpClosedLoopStatus? = null,
     val catalog: NpCatalogSnapshot? = null,
-)
+    val board: NpBoard? = null, val firmware: NpFirmware? = null, val power: NpPowerInfo? = null,
+    val pendingRename: NpPendingRename? = null, val radioMessage: String = "", val verifiedName: String? = null,
+) {
+    val model get() = when { status?.version==1 -> "V1"; board?.v3==true -> "V3 rev1"; board!=null -> "V2"; else -> "V2/V3" }
+    val portsKnown get() = status?.version==1 || board!=null
+    fun port(stream: Int) = board?.port(stream) ?: stream
+    fun stream(port: Int) = board?.stream(port) ?: port
+    fun printedMask(mask: Int) = board?.printedMask(mask) ?: mask
+    fun ports(mask: Int) = (1..3).filter { printedMask(mask) and (1 shl (it-1)) != 0 }
+        .joinToString(" + ") { if(portsKnown)"P$it" else "Stream $it" }.ifEmpty { "None" }
+    fun fresh(nowMs: Long) = status!=null && reportedAtMs>0 && nowMs-reportedAtMs in 0L..30_000L
+    val canUseRadio get() = board!=null && status?.canConfigure==true && status.fault==0L && status.error==0L && !preview.enabled
+}
 
 enum class NpAction { ReadStatus, ApplyProfile, ApplyMedia, ReadMedia, Start, Schedule, Stop, ReadClock, SyncTime, ReadImu,
     Mount, Recover, Format, Overwrite, UsbStreaming, UsbDownload, Loader, Dfu, RescueReset, StartPreview, StopPreview,
-    StageProbeMap, ReadProbeReceipts, ReadClosedLoop, ConfigureClosedLoop, DisableClosedLoop, ReadCatalog, DeleteLast }
+    StageProbeMap, ReadProbeReceipts, ReadClosedLoop, ConfigureClosedLoop, DisableClosedLoop, ReadCatalog, DeleteLast,
+    ReadPower, Standby, DeepSleep, RenameRadio }
 
 /** An explicit UI intent, including the card/position the user confirmed. */
 data class NpCommand(
@@ -77,6 +95,7 @@ data class NpCommand(
     val probeMap: NpProbeMap? = null, val closedLoopSettings: NpClosedLoopSettings? = null,
     val catalogFingerprint: String = "",
     val previewChannels: List<NpPreviewSelection> = emptyList(),
+    val radioSuffix: String = "", val expectedUid: String = "",
 )
 
 data class NpMediaProfile(val cameraHz: Int, val microphone: Boolean)
@@ -237,9 +256,9 @@ internal class NpBleFrameParser(private val onFrame: (Int, ByteArray) -> Unit) {
                     val controlAt = if (command == 0xBA) (2 until pending.size - 66).firstOrNull { at ->
                         val start = pending[at].toInt() and 255
                         val cmd = pending[at + 1].toInt() and 255
-                        val bodyBytes = if (cmd == 0xA7) 128 else 64
+                        val bodyBytes = when (cmd) { 0xA7 -> 128; 0xBC -> 192; else -> 64 }
                         val end = at + bodyBytes + if (start == 0xAD) 4 else 3
-                        start in listOf(0xAD, 0x3C) && cmd in listOf(0xB8, 0xB9, 0xA7) && end <= pending.size &&
+                        start in listOf(0xAD, 0x3C) && cmd in listOf(0xB8, 0xB9, 0xA7, 0xBC) && end <= pending.size &&
                             (if (start == 0xAD) pending[end - 2] == 0xDA.toByte() && pending[end - 1] == 0xDA.toByte() else pending[end - 1] == 0x3E.toByte()) &&
                             NpBleProtocol.checked(pending.subList(at + 2, at + 2 + bodyBytes).toByteArray())
                     } else null

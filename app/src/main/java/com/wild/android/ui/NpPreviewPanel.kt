@@ -38,7 +38,7 @@ private val traceColors=listOf(Color(0xff168bce),Color(0xffc15e18),Color(0xff128
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun NpPreviewPanel(sessions: List<DeviceSessionUiState>,calibrations: MutableMap<Triple<String,Int,Int>,NpDisplayCalibration>,send: (NpCommand)->Unit) {
+internal fun NpPreviewPanel(sessions: List<DeviceSessionUiState>,now: Long,calibrations: MutableMap<Triple<String,Int,Int>,NpDisplayCalibration>,send: (NpCommand)->Unit) {
     var seconds by rememberSaveable { mutableFloatStateOf(2f) }
     var gain by rememberSaveable { mutableFloatStateOf(1f) }
     var cutoff by rememberSaveable { mutableStateOf(0.0) }
@@ -67,7 +67,7 @@ internal fun NpPreviewPanel(sessions: List<DeviceSessionUiState>,calibrations: M
         }
         }
         devices.forEachIndexed { deviceIndex,device -> key(device.id) {
-            NpDevicePreview(device,deviceIndex,seconds,gain,cutoff,spectrum,calibrations,{seconds=it},{gain=it},send)
+            NpDevicePreview(device,now,deviceIndex,seconds,gain,cutoff,spectrum,calibrations,{seconds=it},{gain=it},send)
         } }
         Text("About the signal: NP1 shows up to four channels from one probe/band when compact preview is advertised. NP2 shows up to two AP channels on P1/P2 with filtered-preview firmware (useful band 0–200 Hz). Older firmware is limited to one subsampled trace; high-frequency aliasing is possible. Missing samples are never interpolated. No waveform samples are uploaded to Firebase.")
         Text("Switching devices or control tabs keeps previews running. Leaving WILD-X controls pauses all preview leases, not SD recording.")
@@ -76,13 +76,15 @@ internal fun NpPreviewPanel(sessions: List<DeviceSessionUiState>,calibrations: M
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NpDevicePreview(device: DeviceSessionUiState, index: Int, seconds: Float, gain: Float, cutoff: Double, spectrum: Boolean,
+private fun NpDevicePreview(device: DeviceSessionUiState, now: Long, index: Int, seconds: Float, gain: Float, cutoff: Double, spectrum: Boolean,
     profiles: MutableMap<Triple<String,Int,Int>,NpDisplayCalibration>,onSeconds:(Float)->Unit,onGain:(Float)->Unit,send:(NpCommand)->Unit) {
     val np=device.neuropixels; val status=np.status; val preview=np.preview
     var expanded by rememberSaveable(device.id) { mutableStateOf(device.isConnected) }
     LaunchedEffect(preview.enabled) { if(preview.enabled)expanded=false }
-    var probe by rememberSaveable(device.id) { mutableIntStateOf(1) }
-    var secondProbe by rememberSaveable(device.id) { mutableIntStateOf(1) }
+    fun selected(stream: Int) = status!=null && status.probeMask and (1 shl(stream-1))!=0
+    val initial = (1..3).firstOrNull(::selected) ?: 1
+    var probe by rememberSaveable(device.id, initial) { mutableIntStateOf(initial) }
+    var secondProbe by rememberSaveable(device.id, initial) { mutableIntStateOf(initial) }
     var channels by rememberSaveable(device.id) { mutableStateOf("0") }
     var band by rememberSaveable(device.id) { mutableIntStateOf(0) }
     var showCalibration by rememberSaveable(device.id) { mutableStateOf(false) }
@@ -91,37 +93,38 @@ private fun NpDevicePreview(device: DeviceSessionUiState, index: Int, seconds: F
     val max=if(version==1 && status?.has(0x08000000)==true)4 else if(version==1)1 else 2
     val valid=parsed.size in 1..max && parsed.all { it!=null && it in 0..383 }
     val selections=if(valid) parsed.mapIndexed { i,ch -> NpPreviewSelection(if(version==2 && i==1)secondProbe else probe,ch!!) } else emptyList()
-    val selectionValid=valid && selections.distinct().size==selections.size && selections.all { status!=null && status.probeMask and (1 shl(it.probe-1))!=0 }
+    val selectionValid=np.portsKnown && valid && selections.distinct().size==selections.size && selections.all { status!=null && status.probeMask and (1 shl(it.probe-1))!=0 }
     Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
         Text(device.name,style=MaterialTheme.typography.titleLarge)
-        Text("${device.id.takeLast(8)} · ${if(device.isConnected)status?.stateLabel?:"Reading status" else "Disconnected · last preview retained"}")
+        Text("${device.id.takeLast(8)} · ${when { !device.isConnected -> "Disconnected · last preview retained"; status == null -> "Reading status"; !np.fresh(now) -> "Status unknown · last: ${status.stateLabel}"; else -> status.stateLabel }}")
         FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick={expanded=!expanded},modifier=Modifier.heightIn(min=48.dp)) { Text(if(expanded)"Hide channel setup" else "Choose preview channels") }
             OutlinedButton(onClick={send(NpCommand(NpAction.StopPreview,deviceId=device.id))},enabled=device.isConnected && (preview.enabled || np.busy),modifier=Modifier.heightIn(min=48.dp)) { Text("Pause this preview") }
         }
-        if(expanded) {
+        if (expanded && !np.portsKnown) Text("Refresh device status to identify printed connectors.")
+        if(expanded && np.portsKnown) {
             Text(if(version==1)"NP1 · one probe/band, 1–$max traces" else "NP2 · up to two AP traces; firmware support is checked before use")
             FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                (1..(if(version==1)3 else 2)).forEach { p -> FilterChip(selected=probe==p,onClick={probe=p},enabled=!preview.enabled,label={Text("Probe P$p")},modifier=Modifier.heightIn(min=48.dp)) }
+                (1..(if(version==1)3 else 2)).forEach { p -> val stream=np.stream(p); FilterChip(selected=probe==stream,onClick={probe=stream},enabled=!preview.enabled && selected(stream),label={Text("Probe P$p")},modifier=Modifier.heightIn(min=48.dp)) }
                 if(version==1) (0..1).forEach { b -> FilterChip(selected=band==b,onClick={band=b},enabled=!preview.enabled,label={Text(if(b==0)"AP" else "LFP")},modifier=Modifier.heightIn(min=48.dp)) }
             }
             OutlinedTextField(value=channels,onValueChange={channels=it},label={Text("Channels 0–383 · comma-separated (e.g. 0, 64)")},singleLine=true,enabled=!preview.enabled,modifier=Modifier.fillMaxWidth())
             if(version==2 && parsed.size>1) FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                (1..2).forEach { p -> FilterChip(selected=secondProbe==p,onClick={secondProbe=p},enabled=!preview.enabled,label={Text("Second trace · P$p")},modifier=Modifier.heightIn(min=48.dp)) }
+                (1..2).forEach { p -> val stream=np.stream(p); FilterChip(selected=secondProbe==stream,onClick={secondProbe=stream},enabled=!preview.enabled && selected(stream),label={Text("Second trace · P$p")},modifier=Modifier.heightIn(min=48.dp)) }
             }
             if(!selectionValid) Text("Choose 1–$max distinct channels on active probes.",color=MaterialTheme.colorScheme.error)
             Button(onClick={send(NpCommand(NpAction.StartPreview,probe=probe,channel=selections.first().channel,band=if(version==1)band else 0,deviceId=device.id,previewChannels=selections))},
-                enabled=device.isConnected && !np.busy && !preview.enabled && selectionValid && status?.has(128)==true && status.state==(if(version==1)1 else 3),modifier=Modifier.fillMaxWidth().heightIn(min=52.dp)) { Text(if(np.busy)"Preparing / device busy…" else "Show live preview · keep SD recording") }
-            if(status?.recording!=true) Text("Start a neural SD recording under Recording first. A scheduled/warming-up device is not yet ready for preview.")
+                enabled=device.isConnected && !np.busy && !preview.enabled && selectionValid && np.fresh(now) && status?.has(128)==true && status.capturing,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp)) { Text(if(np.busy)"Preparing / device busy…" else "Show live preview · keep SD recording") }
+            if(status?.capturing!=true) Text("Start a neural SD recording under Recording first. A scheduled/warming-up device is not yet ready for preview.")
         }
         if(np.failure.isNotBlank()) Text(np.failure,color=MaterialTheme.colorScheme.error)
         Text(preview.message)
         if(preview.updatedAtMs>0) Text("Last sample ${java.time.Instant.ofEpochMilli(preview.updatedAtMs).atZone(java.time.ZoneId.systemDefault()).toLocalTime().withNano(0)} · ${"%.1f".format(preview.sampleHz)} Hz · ${preview.gaps} gap bursts${if(!preview.enabled)" · PAUSED / retained" else ""}")
         OutlinedButton(onClick={showCalibration=!showCalibration},modifier=Modifier.heightIn(min=48.dp)) { Text(if(showCalibration)"Hide calibration" else "Calibration / µV units…") }
-        if(showCalibration) {
+        if(showCalibration && np.portsKnown) {
             val ports=(preview.traces.map { it.selection.probe }+selections.map { it.probe }+probe).distinct().sorted()
             val displayBand=if(preview.traces.isNotEmpty())preview.band else if(version==1)band else 0
-            ports.forEach { p -> key(p,displayBand) { NpCalibrationEditor(device.id,version,p,displayBand) { profiles[Triple(device.id,p,displayBand)]=it } } }
+            ports.forEach { p -> key(p,displayBand) { NpCalibrationEditor(device.id,version,p,np.port(p),displayBand) { profiles[Triple(device.id,p,displayBand)]=it } } }
         }
         preview.traces.forEachIndexed { lane,trace -> key(trace.selection.probe,trace.selection.channel,preview.band) {
             val calibration=profiles[Triple(device.id,trace.selection.probe,preview.band)]?.takeIf { it.factory==null || it.factory.version==version }
@@ -132,7 +135,7 @@ private fun NpDevicePreview(device: DeviceSessionUiState, index: Int, seconds: F
             }
             val units=calibration?.units?:"counts"
             val scale=calibration?.scale?:1.0
-            NpTracePlot("${device.name} · P${trace.selection.probe} · Ch ${trace.selection.channel} · ${if(preview.band==0)"AP" else "LFP"}",points,preview,traceColors[(index+lane)%traceColors.size],units,scale,seconds,gain,onSeconds,onGain)
+            NpTracePlot("${device.name} · P${np.port(trace.selection.probe)} · Ch ${trace.selection.channel} · ${if(preview.band==0)"AP" else "LFP"}",points,preview,traceColors[(index+lane)%traceColors.size],units,scale,seconds,gain,onSeconds,onGain)
             if(spectrum && preview.sampleHz>0 && preview.stride>0) NpSpectrumPlot(points,preview,units,traceColors[(index+lane)%traceColors.size])
         } }
     } }
@@ -229,7 +232,7 @@ private fun loadCalibration(context: Context,key: String,version: Int): NpPrevie
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NpCalibrationEditor(device: String,version: Int,probe: Int,band: Int,onChange:(NpDisplayCalibration)->Unit) {
+private fun NpCalibrationEditor(device: String,version: Int,probe: Int,printedPort: Int,band: Int,onChange:(NpDisplayCalibration)->Unit) {
     val context=LocalContext.current;val scope=rememberCoroutineScope();val key=remember(device,probe) {calibrationKey(device,probe)}
     var profile by remember(key,version) { mutableStateOf(loadCalibration(context,key,version)) }
     var serial by rememberSaveable(key,version) {mutableStateOf(profile?.serial?:"")}
@@ -263,7 +266,7 @@ private fun NpCalibrationEditor(device: String,version: Int,probe: Int,band: Int
             catch(e:Exception) {error=e.message?:"Import failed."} finally {busy=false}
         }
     }
-    HorizontalDivider();Text("P$probe · ${if(band==0)"AP" else "LFP"} display calibration",style=MaterialTheme.typography.titleMedium)
+    HorizontalDivider();Text("P$printedPort · ${if(band==0)"AP" else "LFP"} display calibration",style=MaterialTheme.typography.titleMedium)
     Text("Bind to the physical probe serial and actual acquisition gains. This does not read probe identity or apply hardware trims. Saved factory tables require explicit confirmation; recheck after moving probes.")
     OutlinedTextField(value=serial,onValueChange={serial=it;useFactory=false;useUv=false},label={Text("Physical probe serial")},singleLine=true,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),modifier=Modifier.fillMaxWidth())
     if(version==1) Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {

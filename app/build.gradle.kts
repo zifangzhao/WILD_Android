@@ -13,8 +13,8 @@ android {
         // Firebase Authentication requires Android 6.0 (API 23) or newer.
         minSdk = 23
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.1.9"
+        versionCode = 11
+        versionName = "0.1.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

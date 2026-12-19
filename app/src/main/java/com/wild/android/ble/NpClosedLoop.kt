@@ -43,7 +43,7 @@ internal object NpClosedLoop {
         require(if(s.version==1) s.probeMask==3 && s.sampleRate==15000 else s.probeMask==7 && s.sampleRate==20000) { "Qualified SD profiles: NP1 P1+P2 at 15 kHz; NP2 P1+P2+P3 at 20 kHz." }
         require(settings.detectors.size in 1..2 && settings.detectors.size<=caps.maxLanes)
         require(settings.detectors.map { it.probe to it.channel }.distinct().size==settings.detectors.size) { "Choose different detector channels." }
-        if(s.version==2 && settings.detectors.size==2) require(settings.detectors.all { it.probe==2 && it.channel in 0..1 }) { "Two NP2 SD detectors must use P2 channels 0 and 1." }
+        if(s.version==2 && settings.detectors.size==2) require(settings.detectors.all { it.probe==2 && it.channel in 0..1 }) { "Two NP2 SD detectors require stream 2, channels 0 and 1 (V2 P2, V3 P1)." }
         settings.detectors.forEach { d ->
             require(d.probe in 1..3 && d.channel in 0..383)
             val port=1 shl (d.probe-1);val group=1 shl ((d.probe-1)*3+d.channel/128)

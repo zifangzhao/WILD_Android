@@ -6,20 +6,28 @@ import com.wild.android.ble.DeviceSessionUiState
 /** Small last-read summaries ride the existing throttled device document.
  * No waveform samples, parameter images, extra listener, or polling is added. */
 internal fun cloudDeviceDetails(session: DeviceSessionUiState): Map<String, Any> = buildMap {
-    session.neuropixels.status?.let { status ->
-        put("neuropixels", mapOf(
-            "reportedAtMs" to session.neuropixels.reportedAtMs,
-            "version" to status.version, "probeMask" to status.probeMask,
-            "sampleRateHz" to status.sampleRate, "state" to status.state,
-            "stateLabel" to status.stateLabel, "fault" to status.fault,
-            "availableProbeMask" to session.neuropixels.availableProbeMask,
-            "recordedMiB" to status.recordedMiB,
-            "capacityGiB" to status.capacitySectors * 512.0 / 1073741824,
-            "deviceUid" to session.neuropixels.deviceUid,
-        ))
-        put("acquisition", mapOf("reportedAtMs" to session.neuropixels.reportedAtMs,
+    val np = session.neuropixels
+    if (session.isNeuropixels) {
+        val status = np.status ?: return@buildMap
+        // Firestore masks are printed connectors, even when V3 speaks protocol 2.
+        put("neuropixels", buildMap<String, Any> {
+            put("reportedAtMs", np.reportedAtMs)
+            put("version", status.version)
+            if (np.portsKnown) {
+                put("probeMask", np.printedMask(status.probeMask))
+                if (np.availableProbeMask > 0) put("availableProbeMask", np.printedMask(np.availableProbeMask))
+            }
+            if (status.sampleRate > 0) put("sampleRateHz", status.sampleRate)
+            put("state", status.state)
+            put("stateLabel", status.stateLabel)
+            put("fault", status.fault)
+            put("recordedMiB", status.recordedMiB)
+            if (status.capacitySectors > 0) put("capacityGiB", status.capacitySectors / 2097152.0)
+        })
+        if (!status.isMedia) put("acquisition", mapOf("reportedAtMs" to np.reportedAtMs,
             "channelCount" to Integer.bitCount(status.probeMask) * 384,
             "sampleRateHz" to status.sampleRate))
+        return@buildMap
     }
     session.parsedSystemParams?.let { params ->
         put("acquisition", mapOf(

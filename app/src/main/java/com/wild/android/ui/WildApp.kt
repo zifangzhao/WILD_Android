@@ -147,6 +147,7 @@ import com.wild.android.ble.staleDiscoveryDeviceIds
 import com.wild.android.cloud.CloudFleetGatewayState
 import com.wild.android.cloud.CloudFleetPhase
 import com.wild.android.cloud.RemoteFleetDeviceUiState
+import com.wild.android.cloud.remoteFleetGroups
 import com.wild.android.resolvePreviewRouteSessions
 import com.wild.android.resolvePreviewRouteTargetIds
 import java.time.Instant
@@ -1140,9 +1141,13 @@ private fun CloudFleetScreen(
     var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     val signingIn = cloudFleet.phase == CloudFleetPhase.SigningIn
-    val remoteDevices = cloudFleet.remoteDevices
-    val connectedCount = remoteDevices.count { it.connected }
-    val recordingCount = remoteDevices.count { it.recording }
+    var fleetNow by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) { delay(15_000L); fleetNow = System.currentTimeMillis() }
+    }
+    val groups = remember(cloudFleet.remoteDevices, fleetNow) { remoteFleetGroups(cloudFleet.remoteDevices, fleetNow) }
+    val connectedCount = groups.count { group -> group.any { it.connected } }
+    val recordingCount = groups.count { group -> group.any { it.recording } }
 
     DisposableEffect(Unit) {
         onCloudFleetViewVisible(true)
@@ -1313,7 +1318,7 @@ private fun CloudFleetScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Remote device status", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Latest status published by gateway phones on this account.",
+                            "One device per name · each PC or phone reports separately.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
                         )
@@ -1331,19 +1336,17 @@ private fun CloudFleetScreen(
                     }
                 }
 
-                if (remoteDevices.isEmpty()) {
+                if (groups.isEmpty()) {
                     Text(
                         "No cloud device status yet. Keep the gateway phone online and connected to a WILD device.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
                     )
                 } else {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        remoteDevices.forEach { device ->
-                            RemoteFleetDeviceCard(device)
+                    groups.forEach { group ->
+                        Text(group.first().displayName, style = MaterialTheme.typography.titleMedium)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            group.forEach { device -> RemoteFleetDeviceCard(device, fleetNow) }
                         }
                     }
                 }
@@ -1354,7 +1357,7 @@ private fun CloudFleetScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RemoteFleetDeviceCard(device: RemoteFleetDeviceUiState) {
+private fun RemoteFleetDeviceCard(device: RemoteFleetDeviceUiState, now: Long) {
     val statusColor = when {
         device.recording -> MaterialTheme.colorScheme.error
         device.previewing -> Color(0xFF1687F2)
@@ -1371,7 +1374,7 @@ private fun RemoteFleetDeviceCard(device: RemoteFleetDeviceUiState) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                device.displayName,
+                "${if (device.gatewayType == "pc") "PC" else "Phone"} · ${device.gatewayLabel}",
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1382,7 +1385,8 @@ private fun RemoteFleetDeviceCard(device: RemoteFleetDeviceUiState) {
                 color = statusColor,
             )
             Text(
-                "Gateway: ${device.gatewayLabel}",
+                listOfNotNull(device.hardwareVersion, device.firmwareVersion, device.np?.ports?.takeIf { it.isNotBlank() }?.let { "Selected $it" })
+                    .joinToString(" · ").ifEmpty { device.hostState },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                 maxLines = 1,
@@ -1403,8 +1407,14 @@ private fun RemoteFleetDeviceCard(device: RemoteFleetDeviceUiState) {
                 } ?: device.storageUsedMb?.let { usedMb ->
                     DeviceDashboardMetricChip("Storage ${formatUsedSpaceLabel(usedMb)}")
                 }
-                if (device.recording && device.recordingSeconds > 0L) {
-                    DeviceDashboardMetricChip("Rec ${formatSeconds(device.recordingSeconds)}", MaterialTheme.colorScheme.error)
+                device.np?.let { np ->
+                    np.rate?.let { DeviceDashboardMetricChip("$it Hz") }
+                    np.recordedMiB?.let { DeviceDashboardMetricChip("%.1f MiB recorded".format(it)) }
+                    np.capacityGiB?.let { DeviceDashboardMetricChip("SD %.2f GiB".format(it)) }
+                    np.fault?.takeIf { it != 0L }?.let { DeviceDashboardMetricChip("Last fault $it") }
+                }
+                if (device.recordingSeconds > 0L) {
+                    DeviceDashboardMetricChip("${if (device.recording) "Rec" else "Last length"} ${formatSeconds(device.recordingSeconds)}", statusColor)
                 }
                 device.advertisedSampleRateHz?.takeIf { rate -> rate > 0 }?.let { rate ->
                     DeviceDashboardMetricChip("Rate $rate Hz")
@@ -1423,7 +1433,7 @@ private fun RemoteFleetDeviceCard(device: RemoteFleetDeviceUiState) {
                 }
             }
             Text(
-                "Gateway update ${formatCloudAge(device.lastPublishedAtMs)}",
+                "Last observed ${formatCloudAge(device.observedAtMs, now)} · uploaded ${formatCloudAge(device.lastPublishedAtMs, now)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.56f),
             )
@@ -1452,7 +1462,11 @@ private fun cloudFleetStatusColor(phase: CloudFleetPhase): Color {
 
 private fun remoteFleetDeviceStateLabel(device: RemoteFleetDeviceUiState): String {
     return when {
+        device.superseded -> "Older report · newer station available"
+        device.lastReportOnly && device.np != null -> if (device.connected) "Linked · recording status unknown" else "Last report · recording status unknown"
+        device.lastReportOnly -> "Last reported · ${device.hostState}"
         device.recording -> "Recording"
+        device.np != null -> device.np.label ?: device.hostState
         device.previewing -> "Live signal"
         device.connected -> "Connected"
         else -> "Last state: ${device.hostState.lowercase().replaceFirstChar { it.uppercase() }}"
